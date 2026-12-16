@@ -63,7 +63,7 @@ TOOL_NAME = re.compile(
 CHROME_BIN = re.compile(r"(Google Chrome|Chromium|Chrome for Testing|headless_shell|chrome-headless-shell|/chrome)( Helper[^/]*)?(\.app)?(/|$| )", re.I)
 USER_DATA = re.compile(r"--user-data-dir=(\"[^\"]+\"|'[^']+'|\S+)")
 AGENT_SCRIPT = re.compile(r"(^|/)(claude|codex)(\.[cm]?js)?$|@anthropic-ai/claude-code/|@openai/codex/", re.I)
-SETTLED = {"completed", "succeeded", "failed", "done", "settled", "cancelled", "canceled", "stopped", "released"}
+SETTLED = {"completed", "succeeded", "failed", "done", "settled", "cancelled", "canceled", "stopped", "released", "circuit_broken"}
 
 
 class Stop(Exception):

@@ -10,6 +10,8 @@
 - 홑따옴표 안의 글은 낱말 하나로 남아 명령으로 보지 않는다.
   큰따옴표 안의 `$(…)` · 백틱은 셸이 실행하므로 **명령으로 꺼내 다시 읽는다.**
 - `&&` `||` `;` `|` `&` `(` `)` `$(` 백틱 · 줄바꿈에서 명령을 나눈다.
+- 주석(`#` 로 시작하는 낱말)은 **그 줄 끝까지만** 지운다. 다음 줄은 명령이다. 따옴표 안 · 낱말 중간(`a#b` · `$#` · `${#x}`)의
+  `#` 는 글자다. 역슬래시+줄바꿈(줄 이음)은 이어 붙인다.
 - 앞에 붙은 `VAR=값`, `env` `command` `exec` `time` `nohup` `nice` `sudo` `timeout` `xcrun` 을 벗긴다.
 - `sh -c '…'` · `bash -o x -c '…'` · `eval '…'` · `bash <<< '…'` 는 안의 글을 다시 명령으로 읽는다.
 - `cd X &&` 는 뒤 명령의 위치를 바꾼다. `cd X;` · `(cd X)` · `popd` 처럼 실제로 안 바뀔 수 있으면
@@ -33,7 +35,7 @@ _HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 
 def strip_heredocs(cmd):
     """heredoc 본문 줄을 지운다. 머리 줄(`cat <<'EOF'`)은 남긴다."""
-    out, waiting = [], []
+    out, waiting, state = [], [], None
     for line in cmd.split("\n"):
         if waiting:
             end, dash = waiting[0]
@@ -41,15 +43,17 @@ def strip_heredocs(cmd):
                 waiting.pop(0)
             continue
         out.append(line)
-        waiting = [(m.group(3), bool(m.group(1))) for m in _HEREDOC.finditer(line)]
+        marks, state = heredoc_marks(line, state)
+        waiting = [(m.group(3), bool(m.group(1))) for m in marks]
     return "\n".join(out)
 
 
 def heredocs(cmd):
     """[(머리 줄, 본문)] : 본문을 데이터로 볼지 코드로 볼지는 받는 명령에 달려서 훅이 정한다."""
-    out, lines, i = [], cmd.split("\n"), 0
+    out, lines, i, state = [], cmd.split("\n"), 0, None
     while i < len(lines):
-        heads = [(m.group(3), bool(m.group(1))) for m in _HEREDOC.finditer(lines[i])]
+        marks, state = heredoc_marks(lines[i], state)
+        heads = [(m.group(3), bool(m.group(1))) for m in marks]
         header, i = lines[i], i + 1
         for end, dash in heads:
             body = []
@@ -61,16 +65,98 @@ def heredocs(cmd):
     return out
 
 
+def _scan(text, state=None, newline="\n"):
+    """(걷어 낸 글, 첫 주석 자리 또는 None, 끝 상태, 애매한가). 주석 · 줄 이음 · 따옴표를 셸처럼 따라간다.
+
+    `state` 는 앞 글에서 이어진 상태다(줄 단위로 읽을 때 넘긴다): 따옴표 · `$(` 깊이 · 애매함 표시.
+    애매함: 따옴표 밖의 `\\'` · `\\"` · `\\$'` 나 `$'…'` 를 본 뒤에 따옴표 안에서 줄이 넘어갔다. 어디까지가 따옴표인지
+    틀리게 읽었을 수 있다는 뜻이다."""
+    q, stack, shaky = state or (None, (), False)
+    stack, out, i, n, comment, unsure, dollar, braces = list(stack), [], 0, len(text), None, False, False, 0
+    while i < n:
+        c = text[i]
+        was_dollar, dollar = dollar, False
+        if q == "'":                              # 홑따옴표 안: 역슬래시도 글자다
+            q = None if c == "'" else q
+        elif c == "\\" and i + 1 < n:
+            if q is None and (text[i + 1] in "'\"" or text.startswith("$'", i + 1)):
+                shaky = True
+            if text[i + 1] != "\n":
+                out.append(text[i:i + 2])
+            i += 2
+            continue
+        elif q == "$'":
+            q = None if c == "'" else q
+        elif c == "$" and text.startswith("$(", i):
+            stack.append(q)                       # 치환 안은 따옴표가 새로 시작한다
+            q = None
+            out.append("$(")
+            i += 2
+            continue
+        elif q == '"':
+            q = None if c == '"' else q
+        elif c == "(":
+            stack.append(None)
+        elif c == ")":
+            q = stack.pop() if stack else None
+        elif c == "'":                            # `$'…'` 는 이스케이프되지 않은 `$` 하나 바로 뒤일 때만(`\\$'` · `$$'` 는 아니다)
+            q = "$'" if was_dollar else "'"
+            shaky = shaky or was_dollar
+        elif c == '"':
+            q = '"'
+        elif c == "$":
+            dollar = not was_dollar
+            braces += text.startswith("${", i)    # `${a/ #/y}` 안의 `#` 는 주석이 아니다
+        elif c == "}" and braces:
+            braces -= 1
+        elif c == "#" and not braces and (i == 0 or text[i - 1] in " \t\n;&|()"):
+            comment = i if comment is None else comment
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        elif c == "\n":
+            out.append(newline)
+            i += 1
+            continue
+        if c == "\n" and q is not None and shaky:
+            unsure = True
+        out.append(c)
+        i += 1
+    return "".join(out), comment, (q, tuple(stack), shaky), unsure
+
+
+def _plain(text, newline="\n"):
+    """주석과 줄 이음을 셸처럼 걷어 낸 글. 주석은 그 줄 끝까지만 지우고, 역슬래시+줄바꿈은 이어 붙인다.
+
+    따옴표 밖의 줄바꿈은 `newline` 으로 바꾼다(따옴표 안의 줄바꿈은 그대로: `sh -c '…'` 안쪽을 다시 읽을 때 줄이 살아야 한다).
+    `"$(echo "a # b")"` 처럼 `$(` 안에서 새로 열리는 따옴표를 따라간다. 모르는 `#` 는 지우지 않는다(낱말로 남아도 명령을 가리지 않는다).
+    따옴표를 틀리게 읽었을 수 있으면(`_scan` 의 애매함) ValueError 를 낸다. 훅은 그것을 묻는 쪽으로 받는다."""
+    out, _, _, unsure = _scan(text, None, newline)
+    if unsure:
+        raise ValueError("따옴표 해석이 애매하다(이스케이프한 따옴표 · $'…' 뒤에 여러 줄 따옴표)")
+    return out
+
+
+def heredoc_marks(line, state=None):
+    """(그 줄의 heredoc 표시(`<<E`)들, 줄 끝 상태). 주석 안의 것은 뺀다(`# see <<E` 는 heredoc 이 아니다).
+
+    `state` 는 앞 줄에서 이어진 따옴표 상태다. 여러 줄 따옴표가 닫히는 줄의 `#` 를 주석으로 잘못 보지 않으려면 넘겨야 한다."""
+    _, comment, state, _ = _scan(line, state)
+    end = len(line) if comment is None else comment
+    return [m for m in _HEREDOC.finditer(line) if m.start() < end], state
+
+
 def _lex(cmd):
-    text = strip_heredocs(cmd).replace("$'", "'").replace("`", " ; ").replace("$(", " ( ").replace("\n", " ; ")
+    text = _plain(strip_heredocs(cmd), " ; ").replace("$'", "'").replace("`", " ; ").replace("$(", " ( ")
     lex = shlex.shlex(text, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
+    lex.commenters = ""                           # 주석은 _plain 이 줄 단위로 지웠다. shlex 에 맡기면 줄바꿈을 못 봐 끝까지 먹는다
     return list(lex)
 
 
 def substitutions(cmd):
     """홑따옴표 밖의 `$(…)` · 백틱 안쪽 글. 큰따옴표 안이어도 셸이 실행한다."""
-    text, out, i, single = strip_heredocs(cmd), [], 0, False
+    text, out, i, single = _plain(strip_heredocs(cmd)), [], 0, False
     while i < len(text):
         c = text[i]
         if c == "'" and not single and _in_double(text, i):
