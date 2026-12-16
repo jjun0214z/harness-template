@@ -8,7 +8,7 @@
 # - 기준 브랜치는 harness.json 저장소 목록을 따른다. 하네스 자체 작업은 'harness' 또는 하네스 폴더 이름.
 #   origin/<기준> 이 있으면 그것, 없으면(원격이 없는 저장소) 로컬 <기준>. 둘 다 없으면 멈춘다.
 # - worker-start 결과가 불명확해도 자동 재실행하지 않는다. 기존 Dispatch 권한을 회수하면 일하는 작업자가 보고할 수 없다.
-# - 모델은 고정하지 않는다. 필요할 때만 ORCA_CLAUDE_MODEL · ORCA_MODEL 로 Claude 에 override 한다.
+# - 모델은 고정하지 않는다. 필요할 때만 ORCA_CLAUDE_MODEL · ORCA_MODEL 로 Claude 에, ORCA_CODEX_MODEL(· ORCA_CODEX_EFFORT) 로 Codex 에 override 한다.
 #
 # 사용: bash scripts/orca-worker.sh [--agent claude|codex] [--base <ref>] <저장소 키|폴더> <작업이름> <과제 글 | @파일>
 #       ORCA_RUN=<run_id> 를 주면 그 실행(run)에 과제를 붙인다. 없으면 새로 만든다.
@@ -35,6 +35,8 @@ spec="$spec
 
 ---
 [작업자 공통] 배정된 $dir 저장소의 이 워크트리에서만 일한다. 고쳤으면 커밋까지 하고 push 하지 않는다(오케스트레이터가 검토 뒤 올린다).
+이 세션은 이 과제 하나만 한다. 끝내면 다음 일을 이어받지 않는다(새 일은 새 세션이 한다). 다음 사람이 이 대화 없이 이어받도록 결과 · 파일 자리 · 남은 일을 인계 한 장(3KB 안)에 적고 보고 본문에 그 경로를 넣는다. 인계는 커밋하거나 워크트리 밖에 둔다(커밋 안 된 파일이 남으면 정리가 멈춘다).
+기다리려고 차례를 붙들지 않는다(sleep · 파일 기다리기 반복 금지). 명령은 묶어서 적게 부른다.
 끝나면 $ORCA orchestration send --type worker_done --outcome succeeded --subject \"<한 줄 요약>\" --body \"<바꾼 파일 · 검증 명령과 결과 · 커밋 SHA>\" --task-id <task_id> --dispatch-id <dispatch_id> --from <handle> 로 보고한다(실패면 --outcome failed).
 중간 지시 확인: 커밋마다, 테스트를 돌린 뒤, worker_done 직전에 $ORCA orchestration check --terminal <handle> --json 으로 새 지시를 읽고 따른다. consumer_fenced 가 나오면 멈춘다.
 끝내기 전: 자기가 띄운 개발 서버 · 검수용 크롬 · adb 서버를 끄고, 다시 만들 수 있는 찌꺼기는 정확한 경로를 rm -rf 로 바로 지운다. trash · Finder 휴지통으로 보내지 않는다(용량이 그대로 남는다). ~/Documents 와 사용자 파일은 지우지 않는다.
@@ -71,6 +73,7 @@ fi
 model_args=()
 claude_model="${ORCA_CLAUDE_MODEL:-${ORCA_MODEL:-}}"
 [ -n "$claude_model" ] && [ "$agent" = claude ] && model_args=(--model "$claude_model")
+[ -n "${ORCA_CODEX_MODEL:-}" ] && [ "$agent" = codex ] && model_args=(--model "$ORCA_CODEX_MODEL" --effort "${ORCA_CODEX_EFFORT:-medium}")
 mode="${ORCA_WORKTREE_MODE:-}"
 [ -n "$mode" ] || { [ "$works_mode" = inside ] && mode=harness || mode=orca; }
 made_wt=""
@@ -83,6 +86,7 @@ if [ "$mode" = harness ]; then
   made_wt="$("$PY" "$HARNESS_ROOT/harness/scripts/work.py" --root "$HARNESS_ROOT" worktree "$repo" "$name" ${base_args[@]+"${base_args[@]}"})" \
     || { echo "워크트리를 준비하지 못했다(위 이유). 작업자를 띄우지 않는다."; exit 1; }
   [ -d "$made_wt" ] || { echo "워크트리 경로를 받지 못했다: '$made_wt'. 멈춘다."; exit 1; }
+  made_wt="$(cd "$made_wt" && pwd -P)"   # 작업 폴더가 링크(외장 디스크)면 Orca 는 실제 경로로만 알아본다
   # 있는 워크트리에는 만들 때 쓰는 옵션(--repo · --base-branch · --name · --display-name)을 주지 않는다(Orca 가 거절한다)
   place_args=(--worktree "path:$made_wt")
 else

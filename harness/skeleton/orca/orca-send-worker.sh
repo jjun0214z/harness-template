@@ -18,6 +18,14 @@ case "$target" in
           [ -n "$dispatch" ] || { echo "task 의 dispatch 를 찾지 못했다"; exit 1; } ;;
 esac
 dispatch="${dispatch#dispatch:}"
+# 과제 하나 = 세션 하나. 끝난 작업자에게 새 일을 얹지 않는다(긴 지난 대화를 통째로 다시 읽어 사용량이 는다).
+state="$("$ORCA" orchestration worker-show --dispatch "$dispatch" --json 2>/dev/null | j "str((r.get('dispatch') or {}).get('status') or '').lower()" 2>/dev/null)"
+case "$state" in
+  completed|succeeded|failed|done|settled|cancelled|canceled|stopped|released|circuit_broken)
+    echo "이미 끝난 작업자다($state). 새 일은 보내지 않는다. 새 세션으로 띄운다: bash scripts/orca-worker.sh <키> <작업이름> @브리프파일"
+    echo "  같은 작업이름을 주면 남아 있는 워크트리를 그대로 이어 쓴다. 끝난 세션은 orca-finish-worker.sh 로 정리한다."; exit 3 ;;
+  "") echo "작업자 상태를 읽지 못했다. 막지 않고 그대로 보낸다." >&2 ;;
+esac
 body="$body
 
 ---
